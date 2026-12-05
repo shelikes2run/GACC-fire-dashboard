@@ -1,0 +1,3 @@
+2026-12-05 03:35:36,240 INFO stations: 559 ({'CA': 510, 'HI': 49})
+2026-12-05 03:35:39,396 INFO danger.json: 502 stations, day 0 2026-12-03 (492 with BI percentile), to 2026-12-10
+2026-12-05 03:35:39,858 INFO PSA polygons: 30

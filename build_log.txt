@@ -1,0 +1,2 @@
+[11:28:14] current: 32693 station-days (873 stations), 2026-11-12 → 2026-12-20
+[11:28:24] current: 9 GACCs, 211 PSA polygons → out

@@ -26,11 +26,33 @@ BASE = 'https://gacc.nifc.gov/oscc/predictive/weather/'
 PAL_ORDER = ['A', 'B', 'C', 'D', 'Ev', 'E']
 
 
-def _get(url):
+class SourceUnavailable(Exception):
+    """gacc.nifc.gov could not be reached after retries (transient outage)."""
+
+
+def _get(url, attempts=4):
+    import time
     import requests
-    r = requests.get(url, timeout=60, headers={'User-Agent': 'CA-GACC-PAL-feed (GitHub Actions)'})
-    r.raise_for_status()
-    return r.text
+    last = None
+    for i in range(attempts):
+        try:
+            r = requests.get(url, timeout=(20, 60),
+                             headers={'User-Agent': 'CA-GACC-PAL-feed (GitHub Actions)'})
+            if r.status_code >= 500:
+                raise requests.HTTPError(f'{r.status_code} from server', response=r)
+            r.raise_for_status()
+            return r.text
+        except (requests.ConnectionError, requests.Timeout, requests.HTTPError) as e:
+            resp = getattr(e, 'response', None)
+            if resp is not None and resp.status_code < 500:
+                raise                      # 4xx = real problem (URL moved, etc.)
+            last = e
+            if i < attempts - 1:
+                wait = 15 * (i + 1)
+                print(f'fetch failed ({type(e).__name__}); retry {i + 1}/{attempts - 1} in {wait}s',
+                      file=sys.stderr)
+                time.sleep(wait)
+    raise SourceUnavailable(f'{url}: {last}')
 
 
 def _cells(row):
@@ -139,8 +161,13 @@ if __name__ == '__main__':
     ap.add_argument('--js')
     ap.add_argument('--history', help='CSV of daily observed PAL per station (appended, de-duplicated)')
     a = ap.parse_args()
-    page = Path(a.html).read_text() if a.html else _get(BASE + 'pal_combined_report.html')
-    js = Path(a.js).read_text() if a.js else _get(BASE + 'pal_combined_report.js')
+    try:
+        page = Path(a.html).read_text() if a.html else _get(BASE + 'pal_combined_report.html')
+        js = Path(a.js).read_text() if a.js else _get(BASE + 'pal_combined_report.js')
+    except SourceUnavailable as e:
+        # Transient NIFC outage: keep the last published feed, don't fail the run.
+        print(f'::warning title=PAL source unreachable::{e} — keeping last published feed')
+        sys.exit(0)
     gj = parse(page, js)
     n = len(gj['features'])
     if n < 100:

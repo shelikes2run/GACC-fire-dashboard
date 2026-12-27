@@ -149,12 +149,23 @@ def _csv(url, ids, start, end, fms=None):
     return df
 
 
+def _spans(start: str, end: str, max_days: int = 365):
+    """FEMS answers 400 to requests longer than a year. Jan 1 -> today + 10 days passes that in
+    late December, so split a long range in half (both halves then hold observed days)."""
+    a, b = pd.Timestamp(start), pd.Timestamp(end)
+    if (b - a).days + 1 <= max_days:
+        return [(start, end)]
+    mid = a + pd.Timedelta(days=(b - a).days // 2)
+    return [(start, mid.strftime('%Y-%m-%d')), ((mid + pd.Timedelta(days=1)).strftime('%Y-%m-%d'), end)]
+
+
 def fetch_current(pairs: pd.DataFrame, start: str, end: str):
     fms = sorted(pairs['FuelModel'].unique())
     nf, wx = [], []
     for chunk in cn._batches(pairs['stationId'], 20):
-        nf.append(_csv(cn.FEMS_URL, chunk, start, end, fms))
-        wx.append(_csv(cn.FEMS_WX_URL, chunk, start, end))
+        for a, b in _spans(start, end):
+            nf.append(_csv(cn.FEMS_URL, chunk, a, b, fms))
+            wx.append(_csv(cn.FEMS_WX_URL, chunk, a, b))
     nf = pd.concat([d for d in nf if len(d)], ignore_index=True)
     wx = pd.concat([d for d in wx if len(d)], ignore_index=True)
 

@@ -24,6 +24,7 @@ from pathlib import Path
 
 BASE = 'https://gacc.nifc.gov/oscc/predictive/weather/'
 PAL_ORDER = ['A', 'B', 'C', 'D', 'Ev', 'E']
+STATION_RE = re.compile(r'const STATION_DATA\s*=\s*(\[.*?\]);\s*\n', re.S)
 
 
 class SourceUnavailable(Exception):
@@ -55,6 +56,20 @@ def _get(url, attempts=4):
     raise SourceUnavailable(f'{url}: {last}')
 
 
+def _get_js(url, attempts=3, wait=60):
+    """The report .js is sometimes read while it is being rewritten: fetch again until the station
+    list is there. Still missing after that = the format changed, and parse() fails the run."""
+    import time
+    for i in range(attempts):
+        js = _get(url)
+        if STATION_RE.search(js):
+            break
+        if i < attempts - 1:
+            print(f'STATION_DATA missing from the report; retry {i + 1}/{attempts - 1} in {wait}s', file=sys.stderr)
+            time.sleep(wait)
+    return js
+
+
 def _cells(row):
     return re.findall(r'<td[^>]*>(.*?)</td>', row, re.S)
 
@@ -74,7 +89,9 @@ def _table_after(page, heading):
 
 
 def parse(page, js):
-    m = re.search(r'const STATION_DATA\s*=\s*(\[.*?\]);\s*\n', js, re.S)
+    m = STATION_RE.search(js)
+    if not m:
+        sys.exit('STATION_DATA not found in the PAL report .js — report format may have changed; not writing')
     stations = json.loads(m.group(1))
     m = re.search(r'const OVERRIDES_DATA\s*=\s*(\{.*?\});\s*\n', js, re.S)
     overrides = json.loads(m.group(1)) if m else {}
@@ -163,7 +180,7 @@ if __name__ == '__main__':
     a = ap.parse_args()
     try:
         page = Path(a.html).read_text() if a.html else _get(BASE + 'pal_combined_report.html')
-        js = Path(a.js).read_text() if a.js else _get(BASE + 'pal_combined_report.js')
+        js = Path(a.js).read_text() if a.js else _get_js(BASE + 'pal_combined_report.js')
     except SourceUnavailable as e:
         # Transient NIFC outage: keep the last published feed, don't fail the run.
         print(f'::warning title=PAL source unreachable::{e} — keeping last published feed')

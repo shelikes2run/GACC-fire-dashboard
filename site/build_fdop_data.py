@@ -7,7 +7,7 @@ Everything public and keyless, so it runs unattended in GitHub Actions:
              for every RAWS that could go in an FDRA's SIG (FDOP stations from the 2026
              sheet + CA NFDRS RAWS inside or within 25 km of the FDRA)
   fires      FPA FOD 7th edition (Short 2026, FPA_FOD_20260615, 1992-2024, all sizes) for 2006-2024 +
-             WFIGS incident locations (wildfires) for 2025 → today, assigned to forest FDRAs
+             InFORM fire occurrence records (wildfires) for 2025 → today, assigned to forest FDRAs
   burned     CAL FIRE FRAP fire perimeters (all agencies) + WFIGS year-to-date perimeters
              → burned acres and % of each FDRA by year (vegetation-change check)
   scorecard  the yearly "are the FDOP indices still good?" delta for every FDRA, using the
@@ -57,14 +57,14 @@ BUFFER_M = 25000
 MEMBERSHIP = ROOT / 'site' / 'fdra_station_membership_2026.csv'
 POLYGONS = ROOT / 'docs' / 'data' / 'fdras.geojson'
 FOD_URL = 'https://www.fs.usda.gov/rds/archive/products/RDS-2013-0009.7/RDS-2013-0009.7_Data_Format2_GDB.zip'
-WFIGS = 'https://services3.arcgis.com/T4QMspbfLg3qTGWY/arcgis/rest/services/WFIGS_Incident_Locations/FeatureServer/0'
+INFORM = 'https://services3.arcgis.com/T4QMspbfLg3qTGWY/arcgis/rest/services/InFORM_FireOccurrence_Public/FeatureServer/0'
 FRAP = 'https://services1.arcgis.com/jUJYIo9tSA7EHvfZ/arcgis/rest/services/California_Historic_Fire_Perimeters/FeatureServer/0'
 WFIGS_PERIM = 'https://services3.arcgis.com/T4QMspbfLg3qTGWY/arcgis/rest/services/WFIGS_Interagency_Perimeters/FeatureServer/0'
 WFIGS_YTD = 'https://services3.arcgis.com/T4QMspbfLg3qTGWY/arcgis/rest/services/WFIGS_Interagency_Perimeters_YearToDate/FeatureServer/0'
 
 # defaults shared with the Workbench (docs/assets/fdop.js) — keep in step
 # Season, large-fire size and multi-fire day follow the R5 FDOP examples (Sierra South, BDF); calibration is the
-# FFP 10-year minimum (here 15 years, all fires: FPA FOD 7th ed. through 2024, WFIGS after). All are editable per FDRA in the Workbench.
+# FFP 10-year minimum (here 15 years, all fires: FPA FOD 7th ed. through 2024, InFORM after). All are editable per FDRA in the Workbench.
 DEFAULTS = {'season': ['05-01', '11-30'], 'large_fire_ac': 10, 'mfd_n': 2, 'calib': [2011, 2025],
             'veg_yellow_pct': 10, 'veg_red_pct': 20, 'complete_min': 0.8}
 
@@ -285,29 +285,35 @@ def published_fod(pub: Path, g) -> tuple[dict, int]:
     return out, last
 
 
-def wfigs_fires(first_year: int) -> pd.DataFrame:
+def inform_fires(first_year: int) -> pd.DataFrame:
+    """Wildfires after the FPA FOD ends, from the InFORM fire occurrence data records (public view: valid, not
+    quarantined). Every record counts whatever its report status: most state and local fires are never certified."""
     rows = []
     this = datetime.now(TZ).year
     for y in range(first_year, this + 1):
-        feats = arcgis_query(WFIGS, f"POOState IN ({ST_IN}) AND IncidentTypeCategory='WF' AND FireDiscoveryDateTime >= DATE '{y}-01-01' "
-                                    f"AND FireDiscoveryDateTime < DATE '{y + 1}-01-01'",
-                             fields='UniqueFireIdentifier,FireDiscoveryDateTime,IncidentSize,FinalAcres,DiscoveryAcres,FireCause,'
-                                    'POOProtectingAgency,IncidentName,IsCpxChild,CpxID,IrwinID', page=2000)
-        # every fire counts: keep complex members, drop only the complex "parent" record (it duplicates them)
-        parents = {str(f['properties'].get('CpxID')).upper() for f in feats if f['properties'].get('CpxID')}
+        feats = arcgis_query(INFORM, f"POOState IN ({ST_IN}) AND IncidentTypeCategory='WF' AND FireDiscoveryDateTime >= DATE '{y}-01-01' "
+                                     f"AND FireDiscoveryDateTime < DATE '{y + 1}-01-01'",
+                             fields='FORID,UniqueFireIdentifier,FireDiscoveryDateTime,IncidentSize,FinalAcres,DiscoveryAcres,'
+                                    'FireCauseID,POOProtectingAgency,IncidentName,Status', page=2000)
+        if y < this and not feats:
+            raise RuntimeError(f'no InFORM fires returned for {y}')
         for f in feats:
             p, gm = f['properties'], f.get('geometry')
-            if not gm or (str(p.get('IrwinID')).upper() in parents and p.get('IsCpxChild') not in (1, '1', True)):
+            if not gm:
                 continue
             ac = next((p[k] for k in ('FinalAcres', 'IncidentSize', 'DiscoveryAcres') if p.get(k) not in (None, '')), 0)
-            rows.append({'uid': p.get('UniqueFireIdentifier'), 'date': pd.to_datetime(p['FireDiscoveryDateTime'], unit='ms', utc=True)
-                         .tz_convert(TZ).tz_localize(None).normalize(), 'acres': float(ac or 0),
-                         'cause': {'Human': 'H', 'Natural': 'N'}.get(p.get('FireCause'), 'U'),
+            rows.append({'uid': p.get('UniqueFireIdentifier') or p.get('FORID'),
+                         'date': pd.to_datetime(p['FireDiscoveryDateTime'], unit='ms', utc=True).tz_convert(TZ).tz_localize(None).normalize(),
+                         'acres': float(ac or 0), 'cause': {1: 'N', 3: 'H'}.get(p.get('FireCauseID'), 'U'),
                          'lon': gm['coordinates'][0], 'lat': gm['coordinates'][1], 'agency': p.get('POOProtectingAgency'),
-                         'name': p.get('IncidentName') or '', 'src': 'WFIGS'})
-        log.info('WFIGS %d: %d area wildfires', y, len(feats))
+                         'name': p.get('IncidentName') or '', 'src': 'InFORM'})
+        log.info('InFORM %d: %d area wildfires, %d certified', y, len(feats),
+                 sum(f['properties'].get('Status') == 'Certified' for f in feats))
     w = pd.DataFrame(rows)
-    return w.drop_duplicates('uid').drop(columns='uid') if len(w) else w
+    if not len(w):
+        return w
+    w = w[w['date'] >= f'{first_year}-01-01']      # Dec 31 evening fires (UTC next day) are already in the FPA FOD
+    return w.sort_values('acres').drop_duplicates('uid', keep='last').drop(columns='uid')
 
 
 def assign_fires(fires: pd.DataFrame, g) -> dict:
@@ -550,7 +556,7 @@ def main(out: Path, cache: Path, pub: Path | None = None):
         log.warning('FPA FOD download failed: %s', e)
         fod = None
         old_fod, fod_max = published_fod(pub, g)
-    wf = wfigs_fires(fod_max + 1)
+    wf = inform_fires(fod_max + 1)
     fires = pd.concat([x for x in (fod, wf) if x is not None], ignore_index=True).dropna(subset=['lat', 'lon', 'date'])
     by_fdra = assign_fires(fires, g)
     for fid, rows in old_fod.items():
@@ -599,7 +605,7 @@ def main(out: Path, cache: Path, pub: Path | None = None):
     (out / 'index.json').write_text(json.dumps(cn._clean({
         'generated': now.strftime('%Y-%m-%d %H:%M %Z'), 'history_start': f'{START_YEAR}-01-01', 'history_end': last_day,
         'fuel_models': FMS, 'scale': SCALE, 'defaults': DEFAULTS,
-        'sources': {'fires': f'FPA FOD 7th ed. (RDS-2013-0009.7) {START_YEAR}-{fod_max}; WFIGS incident locations {fod_max + 1}-{now.year}',
+        'sources': {'fires': f'FPA FOD 7th ed. (RDS-2013-0009.7) {START_YEAR}-{fod_max}; InFORM fire occurrence records {fod_max + 1}-{now.year}',
                     'fod_last_year': fod_max,
                     'perimeters': ('CAL FIRE FRAP' if AREA.get('perimeters') == 'frap' else 'NIFC interagency perimeter history') + f' {START_YEAR}-{frap_max}' + (f'; WFIGS {frap_max + 1}-{now.year}' if frap_max < now.year - 1 else f'; WFIGS YTD {now.year}' if frap_max < now.year else ''),
                     'nfdrs': 'FEMS daily summaries (observed), NFDRS 2016'},

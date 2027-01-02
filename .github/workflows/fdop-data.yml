@@ -54,7 +54,7 @@ jobs:
           echo "exit $rc" >> build.log
           echo "rc=$rc" >> "$GITHUB_ENV"
           mkdir -p out && tail -300 build.log > out/build_log.txt
-          tail -60 build.log
+          grep '^\[' build.log; tail -15 build.log
       - name: Test run on another branch (nothing published)
         if: steps.guard.outputs.skip != '1' && github.ref != 'refs/heads/main'
         run: exit $rc

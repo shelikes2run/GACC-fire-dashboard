@@ -59,6 +59,7 @@ POLYGONS = ROOT / 'docs' / 'data' / 'fdras.geojson'
 FOD_URL = 'https://www.fs.usda.gov/rds/archive/products/RDS-2013-0009.7/RDS-2013-0009.7_Data_Format2_GDB.zip'
 WFIGS = 'https://services3.arcgis.com/T4QMspbfLg3qTGWY/arcgis/rest/services/WFIGS_Incident_Locations/FeatureServer/0'
 FRAP = 'https://services1.arcgis.com/jUJYIo9tSA7EHvfZ/arcgis/rest/services/California_Historic_Fire_Perimeters/FeatureServer/0'
+WFIGS_PERIM = 'https://services3.arcgis.com/T4QMspbfLg3qTGWY/arcgis/rest/services/WFIGS_Interagency_Perimeters/FeatureServer/0'
 WFIGS_YTD = 'https://services3.arcgis.com/T4QMspbfLg3qTGWY/arcgis/rest/services/WFIGS_Interagency_Perimeters_YearToDate/FeatureServer/0'
 
 # defaults shared with the Workbench (docs/assets/fdop.js) — keep in step
@@ -234,9 +235,11 @@ def fod_fires(cache: Path) -> pd.DataFrame:
         log.info('downloading FPA FOD 7th edition (~160 MB)')
         with requests.get(FOD_URL, stream=True, timeout=900) as r:
             r.raise_for_status()
-            with open(z, 'wb') as f:
+            part = z.with_suffix('.part')     # a broken download must not look like a finished one
+            with open(part, 'wb') as f:
                 for ch in r.iter_content(1 << 20):
                     f.write(ch)
+            part.rename(z)
     d = cache / 'fod7'
     if not d.exists():
         zipfile.ZipFile(z).extractall(d)
@@ -256,6 +259,30 @@ def fod_fires(cache: Path) -> pd.DataFrame:
                         'name': df['FIRE_NAME'].fillna(''), 'src': 'FOD'})
     log.info('FPA FOD area fires %d-%d: %d', START_YEAR, int(df.FIRE_YEAR.max()), len(out))
     return out, int(df.FIRE_YEAR.max())
+
+
+def published_fod(pub: Path, g) -> tuple[dict, int]:
+    """FPA FOD fires by FDRA from the last published build, for when the archive refuses the download.
+    The 7th edition is a fixed file, so these are the same records — but they were assigned to the FDRA boundaries
+    of that build, so every boundary must be unchanged (same acreage); otherwise stop and keep the published data."""
+    old = json.loads((pub / 'burned.json').read_text())
+    last = int(json.loads((pub / 'index.json').read_text())['sources']['fod_last_year'])
+    changed = [r.fdra_id for _, r in g.iterrows()
+               if abs(old.get(r.fdra_id, {}).get('fdra_acres', -9) - r.geometry.area / 4046.86) > 1.5]
+    if changed:
+        raise RuntimeError('FPA FOD download failed and these FDRA boundaries are new or changed since the last build, '
+                           'so the published fires cannot be reused: ' + ', '.join(changed))
+    out = {}
+    for fid in g.fdra_id:
+        f = pub / 'fires' / f'{safe(fid)}.json'
+        rows = [r for r in json.loads(f.read_text()) if r[3] == 'FOD'] if f.exists() else []
+        if rows:
+            out[fid] = rows
+    n = sum(len(v) for v in out.values())
+    if not n:
+        raise RuntimeError(f'no FPA FOD fires in the published data ({pub})')
+    log.info('FPA FOD: reusing %d published fires %d-%d in %d FDRAs (boundaries unchanged)', n, START_YEAR, last, len(out))
+    return out, last
 
 
 def wfigs_fires(first_year: int) -> pd.DataFrame:
@@ -314,12 +341,25 @@ def burned_by_year(g) -> tuple[dict, int]:
         rows = [{'year': int(f['properties']['FIRE_YEAR_INT']), 'name': f['properties'].get('INCIDENT'), 'geometry': shape(f['geometry'])}
                 for f in feats if f.get('geometry') and START_YEAR <= int(f['properties'].get('FIRE_YEAR_INT') or 0) <= this]
     frap_max = max((r['year'] for r in rows), default=START_YEAR)
+    def found(f):                              # year the fire was discovered (not the year of this build)
+        t = f['properties'].get('attr_FireDiscoveryDateTime')
+        return pd.to_datetime(t, unit='ms', utc=True).tz_convert(TZ).year if t else None
+    # finished years the perimeter history does not have yet (each January until it is updated)
+    for y in range(frap_max + 1, this):
+        gap = arcgis_query(WFIGS_PERIM, f"attr_POOState IN ({ST_IN}) AND attr_FireDiscoveryDateTime >= DATE '{y}-01-01' "
+                                        f"AND attr_FireDiscoveryDateTime < DATE '{y + 1}-01-01'",
+                           fields='poly_IncidentName,attr_FireDiscoveryDateTime', out_sr=4326, offset_m=0.0003)
+        if not gap:
+            raise RuntimeError(f'no WFIGS perimeters for {y}, which the perimeter history does not cover yet')
+        rows += [{'year': y, 'name': f['properties'].get('poly_IncidentName'), 'geometry': shape(f['geometry'])}
+                 for f in gap if f.get('geometry')]
+        log.info('WFIGS perimeters %d: %d', y, len(gap))
     if frap_max < this:
         try:
             yt = arcgis_query(WFIGS_YTD, "attr_POOState IN (" + ST_IN + ")", fields='poly_IncidentName,attr_FireDiscoveryDateTime',
                               out_sr=4326, offset_m=0.0003)
             rows += [{'year': this, 'name': f['properties'].get('poly_IncidentName'), 'geometry': shape(f['geometry'])}
-                     for f in yt if f.get('geometry')]
+                     for f in yt if f.get('geometry') and found(f) in (this, None)]
         except Exception as e:
             log.warning('WFIGS YTD perimeters: %s', e)
     p = gpd.GeoDataFrame(rows, crs=4326)
@@ -344,6 +384,8 @@ def burned_by_year(g) -> tuple[dict, int]:
                 trail[y] = round(100 * w.union_all().intersection(r.geometry).area / area, 2)
         out[r.fdra_id] = {'fdra_acres': round(area / 4046.86), 'by_year': yrs, 'trailing5_pct': trail}
     log.info('burned area: perimeters %d-%d (+WFIGS YTD %s)', START_YEAR, frap_max, this if frap_max < this else '—')
+    log.info('burned FDRA acres by year: %s', {y: sum(v['by_year'].get(y, {}).get('acres', 0) for v in out.values())
+                                               for y in range(this - 4, this + 1)})
     return out, frap_max
 
 
@@ -486,7 +528,7 @@ def scorecard(unit, members, fm, hist, fires, burned, cfg=DEFAULTS, weights=None
             'years': rows}
 
 
-def main(out: Path, cache: Path):
+def main(out: Path, cache: Path, pub: Path | None = None):
     import geopandas as gpd  # noqa: F401
     out.mkdir(parents=True, exist_ok=True)
     g, mem = load_fdras()
@@ -499,10 +541,21 @@ def main(out: Path, cache: Path):
         names.setdefault(k, v)
     meta, last_day = write_station_files(hist, out, names)
 
-    fod, fod_max = fod_fires(cache)
+    old_fod = {}
+    try:
+        fod, fod_max = fod_fires(cache)
+    except requests.RequestException as e:
+        if not pub or not (pub / 'index.json').exists():
+            raise
+        log.warning('FPA FOD download failed: %s', e)
+        fod = None
+        old_fod, fod_max = published_fod(pub, g)
     wf = wfigs_fires(fod_max + 1)
-    fires = pd.concat([fod, wf], ignore_index=True).dropna(subset=['lat', 'lon', 'date'])
+    fires = pd.concat([x for x in (fod, wf) if x is not None], ignore_index=True).dropna(subset=['lat', 'lon', 'date'])
     by_fdra = assign_fires(fires, g)
+    for fid, rows in old_fod.items():
+        by_fdra[fid] = sorted(rows + by_fdra.get(fid, []), key=lambda r: r[0])
+    log.info('fires in FDRAs by source: %s', pd.Series([r[3] for v in by_fdra.values() for r in v]).value_counts().to_dict())
     fdir = out / 'fires'
     fdir.mkdir(exist_ok=True)
     for fid, rows in by_fdra.items():
@@ -548,7 +601,7 @@ def main(out: Path, cache: Path):
         'fuel_models': FMS, 'scale': SCALE, 'defaults': DEFAULTS,
         'sources': {'fires': f'FPA FOD 7th ed. (RDS-2013-0009.7) {START_YEAR}-{fod_max}; WFIGS incident locations {fod_max + 1}-{now.year}',
                     'fod_last_year': fod_max,
-                    'perimeters': ('CAL FIRE FRAP' if AREA.get('perimeters') == 'frap' else 'NIFC interagency perimeter history') + f' {START_YEAR}-{frap_max}' + (f'; WFIGS YTD {now.year}' if frap_max < now.year else ''),
+                    'perimeters': ('CAL FIRE FRAP' if AREA.get('perimeters') == 'frap' else 'NIFC interagency perimeter history') + f' {START_YEAR}-{frap_max}' + (f'; WFIGS {frap_max + 1}-{now.year}' if frap_max < now.year - 1 else f'; WFIGS YTD {now.year}' if frap_max < now.year else ''),
                     'nfdrs': 'FEMS daily summaries (observed), NFDRS 2016'},
         'units': units, 'scorecards': cards,
         # every RAWS with history, so a planner can add any station to an FDRA's SIG in the Workbench
@@ -561,4 +614,5 @@ def main(out: Path, cache: Path):
 
 if __name__ == '__main__':
     logging.basicConfig(level=logging.INFO, format='[%(asctime)s] %(message)s', datefmt='%H:%M:%S')
-    main(Path(sys.argv[1]), Path(sys.argv[2]) if len(sys.argv) > 2 else ROOT / 'fdop_cache')
+    main(Path(sys.argv[1]), Path(sys.argv[2]) if len(sys.argv) > 2 else ROOT / 'fdop_cache',
+         Path(sys.argv[3]) if len(sys.argv) > 3 else None)

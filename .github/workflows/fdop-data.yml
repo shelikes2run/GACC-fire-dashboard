@@ -47,13 +47,19 @@ jobs:
         if: steps.guard.outputs.skip != '1'
         run: |
           set +e
-          python src/site/build_fdop_data.py out fdop_cache > build.log 2>&1
+          # last published build: its 2006-2024 fires are reused when the FPA FOD archive refuses the download
+          git clone -q --depth 1 --branch fdop-data "https://github.com/${{ github.repository }}.git" published || true
+          python src/site/build_fdop_data.py out fdop_cache published > build.log 2>&1
           rc=$?
           echo "exit $rc" >> build.log
           echo "rc=$rc" >> "$GITHUB_ENV"
           mkdir -p out && tail -300 build.log > out/build_log.txt
+          tail -60 build.log
+      - name: Test run on another branch (nothing published)
+        if: steps.guard.outputs.skip != '1' && github.ref != 'refs/heads/main'
+        run: exit $rc
       - name: Keep the published data when the build fails (log only)
-        if: steps.guard.outputs.skip != '1' && (env.rc != '0')
+        if: steps.guard.outputs.skip != '1' && (env.rc != '0') && github.ref == 'refs/heads/main'
         run: |
           git clone -q --depth 1 --branch fdop-data "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" keep
           cp out/build_log.txt keep/build_log.txt
@@ -64,7 +70,7 @@ jobs:
           git push -q origin fdop-data
           exit 1
       - name: Publish (single commit)
-        if: steps.guard.outputs.skip != '1' && (env.rc == '0')
+        if: steps.guard.outputs.skip != '1' && (env.rc == '0') && github.ref == 'refs/heads/main'
         run: |
           cd out
           git init -q -b fdop-data
